@@ -1,0 +1,208 @@
+import { nanoid } from 'nanoid';
+import Quiz from '../models/Quiz.js';
+import { hostView, publicView, resultView } from '../controllers/quizController.js';
+
+const timers = new Map();
+const closingQuestions = new Set();
+const room = (code) => `quiz:${code}`;
+const hostRoom = (code) => `host:${code}`;
+const safeAck = (ack, data) => { if (typeof ack === 'function') ack(data); };
+
+export function registerQuizSockets(io) {
+  io.on('connection', (socket) => {
+    socket.on('host:subscribe', async ({ code, token } = {}, ack) => {
+      try {
+        const quiz = await Quiz.findOne({ code: String(code ?? '').toUpperCase() });
+        if (!quiz || quiz.hostToken !== token) return safeAck(ack, { error: 'Host link is invalid.' });
+        socket.data.role = 'host'; socket.data.code = quiz.code;
+        socket.join(room(quiz.code)); socket.join(hostRoom(quiz.code));
+        safeAck(ack, { ok: true, quiz: hostView(quiz) });
+        emitState(io, quiz);
+      } catch { safeAck(ack, { error: 'Unable to load this quiz.' }); }
+    });
+
+    socket.on('participant:join', async ({ code, pin, name, token } = {}, ack) => {
+      try {
+        const lookup = String(code || pin || '').trim().toUpperCase();
+        const quiz = await Quiz.findOne({ $or: [{ code: lookup }, { pin: lookup }] });
+        if (!quiz) return safeAck(ack, { error: 'That quiz link or PIN is not valid.' });
+        let participant = token ? quiz.participants.find((item) => item.token === token) : null;
+        if (quiz.status === 'finished' && !participant) return safeAck(ack, { error: 'This quiz has ended.' });
+        if (!participant) {
+          const cleanName = String(name ?? '').trim().replace(/\s+/g, ' ');
+          if (cleanName.length < 2 || cleanName.length > 24) return safeAck(ack, { error: 'Name must be 2–24 characters.' });
+          if (quiz.participants.some((item) => item.name.toLowerCase() === cleanName.toLowerCase())) return safeAck(ack, { error: 'That name is already in use for this quiz.' });
+          if (quiz.status !== 'lobby') return safeAck(ack, { error: 'This quiz has already started.' });
+          participant = { id: nanoid(12), token: nanoid(36), name: cleanName, score: 0, answers: [], connected: true, joinedAt: new Date() };
+          quiz.participants.push(participant);
+        } else participant.connected = true;
+        await quiz.save();
+        socket.data.role = 'participant'; socket.data.code = quiz.code; socket.data.participantId = participant.id;
+        socket.join(room(quiz.code));
+        const answer = participant.answers.find((item) => item.questionIndex === quiz.currentQuestionIndex);
+        safeAck(ack, {
+          ok: true,
+          participant: { id: participant.id, token: participant.token, name: participant.name },
+          quiz: publicView(quiz), result: resultView(quiz),
+          answer: answer ? { choiceIndex: answer.choiceIndex, ...(quiz.questionClosed ? { correct: answer.correct, points: answer.points, correctIndex: quiz.questions[quiz.currentQuestionIndex]?.correctIndex } : {}) } : null,
+        });
+        emitState(io, quiz);
+      } catch (error) {
+        safeAck(ack, { error: error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? 'That name is already in use for this quiz.' : 'Unable to join. Please try again.' });
+      }
+    });
+
+    socket.on('host:start', async (ack) => {
+      const quiz = await hostQuiz(socket, ack);
+      if (!quiz) return;
+      if (quiz.status !== 'lobby' || !quiz.questions.length) return safeAck(ack, { error: 'Quiz cannot be started right now.' });
+      await openQuestion(io, quiz, 0);
+      safeAck(ack, { ok: true });
+    });
+
+    socket.on('host:next', async (ack) => {
+      const quiz = await hostQuiz(socket, ack);
+      if (!quiz) return;
+      if (quiz.status !== 'active' || !quiz.questionClosed) return safeAck(ack, { error: 'Close the current question before continuing.' });
+      const nextIndex = quiz.currentQuestionIndex + 1;
+      if (nextIndex >= quiz.questions.length) {
+        quiz.status = 'finished'; quiz.endsAt = null; await quiz.save(); clearTimer(quiz.code);
+        emitFinished(io, quiz);
+      } else await openQuestion(io, quiz, nextIndex);
+      safeAck(ack, { ok: true });
+    });
+
+    socket.on('host:pause', async (ack) => {
+      const quiz = await hostQuiz(socket, ack); if (!quiz) return;
+      if (quiz.status !== 'active' || quiz.questionClosed) return safeAck(ack, { error: 'Quiz is not running.' });
+      quiz.status = 'paused'; quiz.pausedAt = new Date(); await quiz.save(); clearTimer(quiz.code); emitState(io, quiz); safeAck(ack, { ok: true });
+    });
+
+    socket.on('host:resume', async (ack) => {
+      const quiz = await hostQuiz(socket, ack); if (!quiz) return;
+      if (quiz.status !== 'paused') return safeAck(ack, { error: 'Quiz is not paused.' });
+      const pausedFor = Date.now() - new Date(quiz.pausedAt).getTime();
+      quiz.questionStartedAt = new Date(new Date(quiz.questionStartedAt).getTime() + pausedFor);
+      quiz.endsAt = new Date(new Date(quiz.endsAt).getTime() + pausedFor);
+      quiz.pausedAt = null; quiz.status = 'active'; await quiz.save(); scheduleTimer(io, quiz); emitState(io, quiz); safeAck(ack, { ok: true });
+    });
+
+    socket.on('host:end', async (ack) => {
+      const quiz = await hostQuiz(socket, ack); if (!quiz) return;
+      if (quiz.currentQuestionIndex >= 0 && !quiz.questionClosed) await closeQuestion(io, quiz);
+      quiz.status = 'finished'; quiz.endsAt = null; await quiz.save(); clearTimer(quiz.code);
+      emitFinished(io, quiz); safeAck(ack, { ok: true });
+    });
+
+    socket.on('participant:answer', async ({ choiceIndex } = {}, ack) => {
+      const { code, participantId } = socket.data;
+      if (!code || !participantId) return safeAck(ack, { error: 'Join a quiz before answering.' });
+      try {
+        const quiz = await Quiz.findOne({ code });
+        if (!quiz || quiz.status !== 'active' || quiz.questionClosed || Date.now() >= new Date(quiz.endsAt).getTime()) return safeAck(ack, { error: 'Answers are closed.' });
+        const question = quiz.questions[quiz.currentQuestionIndex];
+        const index = Number(choiceIndex);
+        if (!Number.isInteger(index) || index < 0 || index >= question.options.length) return safeAck(ack, { error: 'Choose a valid answer.' });
+        const participant = quiz.participants.find((item) => item.id === participantId);
+        if (!participant) return safeAck(ack, { error: 'Participant session not found.' });
+        const now = Date.now();
+        const remaining = Math.max(0, new Date(quiz.endsAt).getTime() - now);
+        const correct = index === question.correctIndex;
+        const points = correct ? Math.min(1000, Math.max(1, Math.round(1000 * remaining / (question.timeLimit * 1000)))) : 0;
+        const answer = { questionIndex: quiz.currentQuestionIndex, choiceIndex: index, correct, points, answeredAt: new Date(now) };
+        const recorded = await Quiz.addAnswer({
+          code, participantId, questionIndex: quiz.currentQuestionIndex,
+          choiceIndex: index, correct, points, now,
+        });
+        if (!recorded) return safeAck(ack, { error: 'Your answer has already been recorded or answers are closed.' });
+        const updatedQuiz = await Quiz.findOne({ code });
+        safeAck(ack, { ok: true, accepted: true });
+        socket.emit('answer:received', { questionIndex: quiz.currentQuestionIndex });
+        broadcastStats(io, updatedQuiz);
+        io.to(room(code)).emit('quiz:scores', resultView(updatedQuiz));
+      } catch { safeAck(ack, { error: 'Could not save your answer.' }); }
+    });
+
+    socket.on('disconnect', async () => {
+      const { code, participantId } = socket.data;
+      if (!code || !participantId) return;
+      try {
+        const quiz = await Quiz.findOne({ code });
+        const participant = quiz?.participants.find((item) => item.id === participantId);
+        const stillConnected = [...io.sockets.sockets.values()].some((activeSocket) => activeSocket.data.code === code && activeSocket.data.participantId === participantId);
+        if (participant && !stillConnected) { participant.connected = false; await quiz.save(); emitState(io, quiz); }
+      } catch { /* The client can reconnect with its saved participant token. */ }
+    });
+  });
+}
+
+export async function recoverQuizTimers(io) {
+  const activeQuizzes = await Quiz.find({ status: 'active', questionClosed: false, endsAt: { $ne: null } });
+  activeQuizzes.forEach((quiz) => scheduleTimer(io, quiz));
+}
+
+async function hostQuiz(socket, ack) {
+  if (socket.data.role !== 'host' || !socket.data.code) { safeAck(ack, { error: 'Host authorization required.' }); return null; }
+  try { return await Quiz.findOne({ code: socket.data.code }); } catch { safeAck(ack, { error: 'Quiz unavailable.' }); return null; }
+}
+
+async function openQuestion(io, quiz, index) {
+  quiz.currentQuestionIndex = index; quiz.status = 'active'; quiz.questionClosed = false; quiz.pausedAt = null;
+  quiz.questionStartedAt = new Date(); quiz.endsAt = new Date(Date.now() + quiz.questions[index].timeLimit * 1000);
+  await quiz.save(); scheduleTimer(io, quiz); emitState(io, quiz); broadcastStats(io, quiz);
+}
+
+function scheduleTimer(io, quiz) {
+  clearTimer(quiz.code);
+  const interval = setInterval(async () => {
+    const current = await Quiz.findOne({ code: quiz.code });
+    if (!current || current.status !== 'active' || current.questionClosed) return clearTimer(quiz.code);
+    const remainingMs = new Date(current.endsAt).getTime() - Date.now();
+    io.to(room(current.code)).emit('quiz:timer', { remaining: Math.max(0, Math.ceil(remainingMs / 1000)), endsAt: current.endsAt });
+    if (remainingMs <= 0) await closeQuestion(io, current);
+  }, 1000);
+  timers.set(quiz.code, interval);
+}
+
+async function closeQuestion(io, quiz) {
+  if (closingQuestions.has(quiz.code)) return;
+  closingQuestions.add(quiz.code);
+  clearTimer(quiz.code);
+  try {
+    quiz.questionClosed = true; quiz.status = 'active'; await quiz.save();
+    const results = resultView(quiz);
+    for (const socket of io.sockets.sockets.values()) {
+      if (socket.data.code !== quiz.code || socket.data.role !== 'participant') continue;
+      const participant = quiz.participants.find((item) => item.id === socket.data.participantId);
+      const answer = participant?.answers.find((item) => item.questionIndex === quiz.currentQuestionIndex);
+      socket.emit('answer:result', {
+        questionIndex: quiz.currentQuestionIndex, choiceIndex: answer?.choiceIndex ?? null,
+        correct: answer?.correct ?? false, points: answer?.points ?? 0,
+        correctIndex: quiz.questions[quiz.currentQuestionIndex].correctIndex,
+      });
+    }
+    io.to(room(quiz.code)).emit('quiz:closed', { quiz: publicView(quiz), results });
+    io.to(hostRoom(quiz.code)).emit('quiz:host-closed', { quiz: hostView(quiz), results });
+    broadcastStats(io, quiz);
+  } finally {
+    closingQuestions.delete(quiz.code);
+  }
+}
+
+function broadcastStats(io, quiz) {
+  const question = quiz.questions[quiz.currentQuestionIndex];
+  if (!question) return;
+  const counts = question.options.map((_, optionIndex) => quiz.participants.filter((p) => p.answers.some((a) => a.questionIndex === quiz.currentQuestionIndex && a.choiceIndex === optionIndex)).length);
+  io.to(room(quiz.code)).emit('quiz:stats', { counts, totalAnswers: counts.reduce((sum, count) => sum + count, 0), correctIndex: quiz.questionClosed ? question.correctIndex : undefined });
+}
+
+function emitState(io, quiz) {
+  io.to(room(quiz.code)).emit('quiz:state', publicView(quiz));
+  io.to(hostRoom(quiz.code)).emit('quiz:host-state', hostView(quiz));
+}
+function emitFinished(io, quiz) {
+  const results = resultView(quiz);
+  io.to(room(quiz.code)).emit('quiz:finished', { quiz: publicView(quiz), results });
+  io.to(hostRoom(quiz.code)).emit('quiz:host-finished', { quiz: hostView(quiz), results });
+}
+function clearTimer(code) { if (timers.has(code)) clearInterval(timers.get(code)); timers.delete(code); }
