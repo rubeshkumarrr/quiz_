@@ -3,7 +3,7 @@ import { Activity, ArrowLeft, ArrowRight, Check, CircleHelp, Copy, ExternalLink,
 import QuestionBuilder from '../components/QuestionBuilder.jsx';
 import { emitAck, hostStorageKey, request, resolveImageUrl, socket } from '../lib.js';
 
-const colors = ['#8655ec', '#3478f6', '#efa53a', '#e9557e'];
+const colors = ['#d9a420', '#d96b27', '#2f8f83', '#c44545'];
 
 export default function HostPage({ code }) {
   const token = localStorage.getItem(hostStorageKey(code));

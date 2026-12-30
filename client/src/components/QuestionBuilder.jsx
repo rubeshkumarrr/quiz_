@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Check, ChevronDown, CirclePlus, Clock3, GripVertical, ImagePlus, Link2, LoaderCircle, Plus, Trash2, X } from 'lucide-react';
 import { resolveImageUrl, uploadQuestionImage } from '../lib.js';
 
-const colors = ['#8b5cf6', '#3478f6', '#ed9a37', '#e65379'];
+const colors = ['#d9a420', '#d96b27', '#2f8f83', '#c44545'];
 const blankQuestion = (number) => ({ id: crypto.randomUUID(), prompt: '', imageUrl: '', options: ['', ''], correctIndex: 0, timeLimit: 30, number });
 
 export default function QuestionBuilder({ initialQuestions, onSave, onCancel, submitLabel = 'Save quiz', disabled = false }) {

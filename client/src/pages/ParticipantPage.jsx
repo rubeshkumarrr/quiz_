@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, ArrowRight, Brain, Check, Clock3, Crown, LoaderCircle, LockKeyhole, PartyPopper, Trophy, Users, X } from 'lucide-react';
 import { emitAck, participantStorageKey, request, resolveImageUrl, socket } from '../lib.js';
 
-const answerColors = ['#8454e8', '#3576f6', '#e99a36', '#e45378'];
+const answerColors = ['#d9a420', '#d96b27', '#2f8f83', '#c44545'];
 
 export default function ParticipantPage({ code: initialCode }) {
   const [quiz, setQuiz] = useState(null);
