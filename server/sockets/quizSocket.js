@@ -4,8 +4,12 @@ import { cleanupUploadedImages, hostView, publicView, resultView } from '../cont
 
 const timers = new Map();
 const hostDisconnectTimers = new Map();
+const stateBroadcastTimers = new Map();
+const scoreBroadcastTimers = new Map();
 const closingQuestions = new Set();
 const HOST_DISCONNECT_GRACE_MS = 30_000;
+const STATE_BROADCAST_INTERVAL_MS = 200;
+const SCORE_BROADCAST_INTERVAL_MS = 250;
 const room = (code) => `quiz:${code}`;
 const hostRoom = (code) => `host:${code}`;
 const safeAck = (ack, data) => { if (typeof ack === 'function') ack(data); };
@@ -38,9 +42,12 @@ export function registerQuizSockets(io) {
           if (quiz.participants.some((item) => item.name.toLowerCase() === cleanName.toLowerCase())) return safeAck(ack, { error: 'That name is already in use for this quiz.' });
           if (quiz.status !== 'lobby') return safeAck(ack, { error: 'This quiz has already started.' });
           participant = { id: nanoid(12), token: nanoid(36), name: cleanName, score: 0, answers: [], connected: true, joinedAt: new Date() };
+          Quiz.insertParticipant(quiz.code, participant);
           quiz.participants.push(participant);
-        } else participant.connected = true;
-        await quiz.save();
+        } else {
+          participant.connected = true;
+          Quiz.setParticipantConnected(quiz.code, participant.id, true);
+        }
         socket.data.role = 'participant'; socket.data.code = quiz.code; socket.data.participantId = participant.id;
         socket.join(room(quiz.code));
         const answer = participant.answers.find((item) => item.questionIndex === quiz.currentQuestionIndex);
@@ -50,7 +57,7 @@ export function registerQuizSockets(io) {
           quiz: publicView(quiz), result: resultView(quiz),
           answer: answer ? { choiceIndex: answer.choiceIndex, ...(quiz.questionClosed ? { correct: answer.correct, points: answer.points, correctIndex: quiz.questions[quiz.currentQuestionIndex]?.correctIndex } : {}) } : null,
         });
-        emitState(io, quiz);
+        scheduleStateBroadcast(io, quiz.code);
       } catch (error) {
         safeAck(ack, { error: error.code === 'SQLITE_CONSTRAINT_UNIQUE' ? 'That name is already in use for this quiz.' : 'Unable to join. Please try again.' });
       }
@@ -118,28 +125,22 @@ export function registerQuizSockets(io) {
       const { code, participantId } = socket.data;
       if (!code || !participantId) return safeAck(ack, { error: 'Join a quiz before answering.' });
       try {
-        const quiz = await Quiz.findOne({ code });
-        if (!quiz || quiz.status !== 'active' || quiz.questionClosed || Date.now() >= new Date(quiz.endsAt).getTime()) return safeAck(ack, { error: 'Answers are closed.' });
-        const question = quiz.questions[quiz.currentQuestionIndex];
-        const index = Number(choiceIndex);
-        if (!Number.isInteger(index) || index < 0 || index >= question.options.length) return safeAck(ack, { error: 'Choose a valid answer.' });
-        const participant = quiz.participants.find((item) => item.id === participantId);
-        if (!participant) return safeAck(ack, { error: 'Participant session not found.' });
+        const meta = Quiz.getAnswerMeta(code);
         const now = Date.now();
-        const remaining = Math.max(0, new Date(quiz.endsAt).getTime() - now);
-        const correct = index === question.correctIndex;
-        const points = correct ? Math.min(1000, Math.max(1, Math.round(1000 * remaining / (question.timeLimit * 1000)))) : 0;
-        const answer = { questionIndex: quiz.currentQuestionIndex, choiceIndex: index, correct, points, answeredAt: new Date(now) };
+        if (!meta || meta.status !== 'active' || meta.questionClosed || now >= Number(meta.endsAt)) return safeAck(ack, { error: 'Answers are closed.' });
+        const index = Number(choiceIndex);
+        if (!Number.isInteger(index) || index < 0 || index >= meta.optionCount) return safeAck(ack, { error: 'Choose a valid answer.' });
+        const remaining = Math.max(0, Number(meta.endsAt) - now);
+        const correct = index === meta.correctIndex;
+        const points = correct ? Math.min(1000, Math.max(1, Math.round(1000 * remaining / (meta.timeLimit * 1000)))) : 0;
         const recorded = await Quiz.addAnswer({
-          code, participantId, questionIndex: quiz.currentQuestionIndex,
+          code, participantId, questionIndex: meta.currentQuestionIndex,
           choiceIndex: index, correct, points, now,
         });
         if (!recorded) return safeAck(ack, { error: 'Your answer has already been recorded or answers are closed.' });
-        const updatedQuiz = await Quiz.findOne({ code });
         safeAck(ack, { ok: true, accepted: true });
-        socket.emit('answer:received', { questionIndex: quiz.currentQuestionIndex });
-        broadcastStats(io, updatedQuiz);
-        io.to(room(code)).emit('quiz:scores', resultView(updatedQuiz));
+        socket.emit('answer:received', { questionIndex: meta.currentQuestionIndex });
+        scheduleScoreBroadcast(io, code);
       } catch { safeAck(ack, { error: 'Could not save your answer.' }); }
     });
 
@@ -152,10 +153,10 @@ export function registerQuizSockets(io) {
       }
       if (!code || !participantId) return;
       try {
-        const quiz = await Quiz.findOne({ code });
-        const participant = quiz?.participants.find((item) => item.id === participantId);
         const stillConnected = [...io.sockets.sockets.values()].some((activeSocket) => activeSocket.data.code === code && activeSocket.data.participantId === participantId);
-        if (participant && !stillConnected) { participant.connected = false; await quiz.save(); emitState(io, quiz); }
+        if (!stillConnected && Quiz.setParticipantConnected(code, participantId, false)) {
+          scheduleStateBroadcast(io, code);
+        }
       } catch { /* The client can reconnect with its saved participant token. */ }
     });
   });
@@ -180,11 +181,14 @@ async function openQuestion(io, quiz, index) {
 function scheduleTimer(io, quiz) {
   clearTimer(quiz.code);
   const interval = setInterval(async () => {
-    const current = await Quiz.findOne({ code: quiz.code });
-    if (!current || current.status !== 'active' || current.questionClosed) return clearTimer(quiz.code);
-    const remainingMs = new Date(current.endsAt).getTime() - Date.now();
-    io.to(room(current.code)).emit('quiz:timer', { remaining: Math.max(0, Math.ceil(remainingMs / 1000)), endsAt: current.endsAt });
-    if (remainingMs <= 0) await closeQuestion(io, current);
+    const state = Quiz.getTimerState(quiz.code);
+    if (!state || state.status !== 'active' || state.questionClosed || state.endsAt == null) return clearTimer(quiz.code);
+    const remainingMs = Number(state.endsAt) - Date.now();
+    io.to(room(state.code)).emit('quiz:timer', { remaining: Math.max(0, Math.ceil(remainingMs / 1000)), endsAt: new Date(Number(state.endsAt)) });
+    if (remainingMs <= 0) {
+      const current = await Quiz.findOne({ code: quiz.code });
+      if (current && current.status === 'active' && !current.questionClosed) await closeQuestion(io, current);
+    }
   }, 1000);
   timers.set(quiz.code, interval);
 }
@@ -193,6 +197,7 @@ async function closeQuestion(io, quiz) {
   if (closingQuestions.has(quiz.code)) return;
   closingQuestions.add(quiz.code);
   clearTimer(quiz.code);
+  clearBroadcastTimers(quiz.code);
   try {
     quiz.questionClosed = true; quiz.status = 'active'; await quiz.save();
     const results = resultView(quiz);
@@ -217,8 +222,41 @@ async function closeQuestion(io, quiz) {
 function broadcastStats(io, quiz) {
   const question = quiz.questions[quiz.currentQuestionIndex];
   if (!question) return;
-  const counts = question.options.map((_, optionIndex) => quiz.participants.filter((p) => p.answers.some((a) => a.questionIndex === quiz.currentQuestionIndex && a.choiceIndex === optionIndex)).length);
-  io.to(room(quiz.code)).emit('quiz:stats', { counts, totalAnswers: counts.reduce((sum, count) => sum + count, 0), correctIndex: quiz.questionClosed ? question.correctIndex : undefined });
+  const { counts, totalAnswers } = Quiz.getAnswerStats(quiz.code, quiz.currentQuestionIndex, question.options.length);
+  io.to(room(quiz.code)).emit('quiz:stats', { counts, totalAnswers, correctIndex: quiz.questionClosed ? question.correctIndex : undefined });
+}
+
+function scheduleStateBroadcast(io, code) {
+  if (stateBroadcastTimers.has(code)) return;
+  const timeout = setTimeout(async () => {
+    stateBroadcastTimers.delete(code);
+    try {
+      const quiz = await Quiz.findOne({ code });
+      if (quiz) emitState(io, quiz);
+    } catch { /* Ignore transient read errors. */ }
+  }, STATE_BROADCAST_INTERVAL_MS);
+  stateBroadcastTimers.set(code, timeout);
+}
+
+function scheduleScoreBroadcast(io, code) {
+  if (scoreBroadcastTimers.has(code)) return;
+  const timeout = setTimeout(async () => {
+    scoreBroadcastTimers.delete(code);
+    try {
+      const quiz = await Quiz.findOne({ code });
+      if (!quiz) return;
+      broadcastStats(io, quiz);
+      io.to(room(code)).emit('quiz:scores', resultView(quiz));
+    } catch { /* Ignore transient read errors. */ }
+  }, SCORE_BROADCAST_INTERVAL_MS);
+  scoreBroadcastTimers.set(code, timeout);
+}
+
+function clearBroadcastTimers(code) {
+  if (stateBroadcastTimers.has(code)) clearTimeout(stateBroadcastTimers.get(code));
+  if (scoreBroadcastTimers.has(code)) clearTimeout(scoreBroadcastTimers.get(code));
+  stateBroadcastTimers.delete(code);
+  scoreBroadcastTimers.delete(code);
 }
 
 function emitState(io, quiz) {
@@ -247,6 +285,7 @@ function scheduleHostCleanup(io, code) {
 function eraseQuizData(io, code, { notifyParticipants = false } = {}) {
   clearTimer(code);
   clearHostDisconnectTimer(code);
+  clearBroadcastTimers(code);
   try {
     const { deleted, unreferencedUploads } = Quiz.deleteByCode(code);
     cleanupUploadedImages(unreferencedUploads);

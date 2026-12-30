@@ -169,6 +169,49 @@ export default class Quiz {
     return submit();
   }
 
+  static getTimerState(code) {
+    return db.prepare('SELECT code, status, current_question_index AS currentQuestionIndex, question_closed AS questionClosed, ends_at AS endsAt FROM quizzes WHERE code = ?').get(code) || null;
+  }
+
+  static getAnswerStats(code, questionIndex, optionCount) {
+    const rows = db.prepare(`
+      SELECT choice_index AS choiceIndex, COUNT(*) AS count
+      FROM answers
+      WHERE quiz_code = ? AND question_index = ?
+      GROUP BY choice_index
+    `).all(code, questionIndex);
+    const counts = Array.from({ length: optionCount }, () => 0);
+    let totalAnswers = 0;
+    for (const row of rows) {
+      if (row.choiceIndex >= 0 && row.choiceIndex < optionCount) counts[row.choiceIndex] = row.count;
+      totalAnswers += row.count;
+    }
+    return { counts, totalAnswers };
+  }
+
+  static getAnswerMeta(code) {
+    return db.prepare(`
+      SELECT q.status, q.current_question_index AS currentQuestionIndex, q.question_closed AS questionClosed,
+        q.ends_at AS endsAt, qs.correct_index AS correctIndex, qs.time_limit AS timeLimit,
+        (SELECT COUNT(*) FROM options o WHERE o.quiz_code = q.code AND o.question_index = q.current_question_index) AS optionCount
+      FROM quizzes q
+      LEFT JOIN questions qs ON qs.quiz_code = q.code AND qs.question_index = q.current_question_index
+      WHERE q.code = ?
+    `).get(code) || null;
+  }
+
+  static setParticipantConnected(code, participantId, connected) {
+    return db.prepare('UPDATE participants SET connected = ? WHERE quiz_code = ? AND id = ?').run(connected ? 1 : 0, code, participantId).changes > 0;
+  }
+
+  static insertParticipant(code, participant) {
+    const now = millis(participant.joinedAt) ?? Date.now();
+    db.prepare(`
+      INSERT INTO participants (quiz_code, id, token, name, score, connected, joined_at)
+      VALUES (?, ?, ?, ?, 0, 1, ?)
+    `).run(code, participant.id, participant.token, participant.name, now);
+  }
+
   static deleteByCode(code) {
     const normalized = String(code ?? '').toUpperCase();
     const remove = db.transaction(() => {
