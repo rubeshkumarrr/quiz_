@@ -8,7 +8,9 @@ const configuredPath = process.env.SQLITE_PATH;
 const databasePath = configuredPath
   ? resolve(process.cwd(), configuredPath)
   : resolve(here, '../data/livequiz.sqlite');
+export const uploadsDir = resolve(dirname(databasePath), 'uploads');
 mkdirSync(dirname(databasePath), { recursive: true });
+mkdirSync(uploadsDir, { recursive: true });
 
 export const db = new Database(databasePath);
 db.pragma('foreign_keys = ON');
@@ -34,6 +36,7 @@ db.exec(`
     quiz_code TEXT NOT NULL REFERENCES quizzes(code) ON DELETE CASCADE,
     question_index INTEGER NOT NULL,
     prompt TEXT NOT NULL,
+    image_url TEXT,
     correct_index INTEGER NOT NULL,
     time_limit INTEGER NOT NULL DEFAULT 30 CHECK(time_limit BETWEEN 5 AND 180),
     PRIMARY KEY (quiz_code, question_index)
@@ -73,6 +76,11 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_participants_quiz_score ON participants(quiz_code, score DESC);
   CREATE INDEX IF NOT EXISTS idx_answers_quiz_question ON answers(quiz_code, question_index);
 `);
+
+const questionColumns = db.prepare('PRAGMA table_info(questions)').all();
+if (!questionColumns.some((column) => column.name === 'image_url')) {
+  db.exec('ALTER TABLE questions ADD COLUMN image_url TEXT');
+}
 
 export function closeDatabase() {
   if (db.open) db.close();

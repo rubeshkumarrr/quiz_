@@ -4,6 +4,7 @@ import express from 'express';
 import cors from 'cors';
 import { Server } from 'socket.io';
 import quizRoutes from './routes/quizRoutes.js';
+import { getUploadedImage, uploadQuestionImage } from './controllers/quizController.js';
 import { recoverQuizTimers, registerQuizSockets } from './sockets/quizSocket.js';
 
 const app = express();
@@ -14,8 +15,10 @@ const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
   .filter(Boolean);
 const io = new Server(httpServer, { cors: { origin: allowedOrigins, methods: ['GET', 'POST', 'PUT'] } });
 app.use(cors({ origin: allowedOrigins }));
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '5mb' }));
 app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'livequiz-api' }));
+app.post('/api/uploads/image', uploadQuestionImage);
+app.get('/api/uploads/:filename', getUploadedImage);
 app.use('/api/quizzes', quizRoutes);
 app.use((error, _req, res, _next) => {
   console.error(error);

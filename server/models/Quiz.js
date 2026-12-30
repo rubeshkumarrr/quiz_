@@ -2,7 +2,7 @@ import { db } from './database.js';
 
 const millis = (value) => value == null ? null : value instanceof Date ? value.getTime() : Number(value);
 const asDate = (value) => value == null ? null : new Date(Number(value));
-const questionSignature = (questions) => JSON.stringify(questions.map(({ prompt, options, correctIndex, timeLimit }) => ({ prompt, options, correctIndex, timeLimit })));
+const questionSignature = (questions) => JSON.stringify(questions.map(({ prompt, imageUrl, options, correctIndex, timeLimit }) => ({ prompt, imageUrl: imageUrl || null, options, correctIndex, timeLimit })));
 
 class QuizDocument {
   constructor(data) {
@@ -16,10 +16,10 @@ class QuizDocument {
     const update = db.prepare(`UPDATE quizzes SET title = ?, description = ?, status = ?, current_question_index = ?, question_closed = ?, question_started_at = ?, ends_at = ?, paused_at = ?, updated_at = ? WHERE code = ?`);
     const saveQuestions = db.transaction((questions) => {
       db.prepare('DELETE FROM questions WHERE quiz_code = ?').run(this.code);
-      const insertQuestion = db.prepare('INSERT INTO questions (quiz_code, question_index, prompt, correct_index, time_limit) VALUES (?, ?, ?, ?, ?)');
+      const insertQuestion = db.prepare('INSERT INTO questions (quiz_code, question_index, prompt, image_url, correct_index, time_limit) VALUES (?, ?, ?, ?, ?, ?)');
       const insertOption = db.prepare('INSERT INTO options (quiz_code, question_index, option_index, text) VALUES (?, ?, ?, ?)');
       questions.forEach((question, questionIndex) => {
-        insertQuestion.run(this.code, questionIndex, question.prompt, question.correctIndex, question.timeLimit);
+        insertQuestion.run(this.code, questionIndex, question.prompt, question.imageUrl || null, question.correctIndex, question.timeLimit);
         question.options.forEach((option, optionIndex) => insertOption.run(this.code, questionIndex, optionIndex, option));
       });
     });
@@ -55,7 +55,7 @@ function hydrate(code) {
   const row = db.prepare('SELECT * FROM quizzes WHERE code = ?').get(code);
   if (!row) return null;
   const questionRows = db.prepare(`
-    SELECT q.question_index AS questionIndex, q.prompt, q.correct_index AS correctIndex, q.time_limit AS timeLimit,
+    SELECT q.question_index AS questionIndex, q.prompt, q.image_url AS imageUrl, q.correct_index AS correctIndex, q.time_limit AS timeLimit,
       o.option_index AS optionIndex, o.text AS optionText
     FROM questions q LEFT JOIN options o USING (quiz_code, question_index)
     WHERE q.quiz_code = ? ORDER BY q.question_index, o.option_index
@@ -63,7 +63,7 @@ function hydrate(code) {
   const questions = [];
   for (const item of questionRows) {
     if (!questions[item.questionIndex]) questions[item.questionIndex] = {
-      prompt: item.prompt, correctIndex: item.correctIndex, timeLimit: item.timeLimit, options: [],
+      prompt: item.prompt, imageUrl: item.imageUrl || null, correctIndex: item.correctIndex, timeLimit: item.timeLimit, options: [],
     };
     if (item.optionText !== null) questions[item.questionIndex].options[item.optionIndex] = item.optionText;
   }
@@ -121,10 +121,10 @@ export default class Quiz {
         createdAt: new Date(now), updatedAt: new Date(now), participants: data.participants ?? [],
       });
       quiz._originalQuestions = '[]';
-      const insertQuestion = db.prepare('INSERT INTO questions (quiz_code, question_index, prompt, correct_index, time_limit) VALUES (?, ?, ?, ?, ?)');
+      const insertQuestion = db.prepare('INSERT INTO questions (quiz_code, question_index, prompt, image_url, correct_index, time_limit) VALUES (?, ?, ?, ?, ?, ?)');
       const insertOption = db.prepare('INSERT INTO options (quiz_code, question_index, option_index, text) VALUES (?, ?, ?, ?)');
       quiz.questions.forEach((question, questionIndex) => {
-        insertQuestion.run(quiz.code, questionIndex, question.prompt, question.correctIndex, question.timeLimit);
+        insertQuestion.run(quiz.code, questionIndex, question.prompt, question.imageUrl || null, question.correctIndex, question.timeLimit);
         question.options.forEach((option, optionIndex) => insertOption.run(quiz.code, questionIndex, optionIndex, option));
       });
       return quiz;
