@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { customAlphabet, nanoid } from 'nanoid';
 import Quiz from '../models/Quiz.js';
@@ -60,6 +60,28 @@ export function getUploadedImage(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
   return res.sendFile(filePath);
+}
+
+export function cleanupUploadedImages(filenames = []) {
+  for (const filename of filenames) {
+    if (!SAFE_UPLOAD_FILE.test(filename)) continue;
+    try {
+      const filePath = join(uploadsDir, filename);
+      if (existsSync(filePath)) unlinkSync(filePath);
+    } catch { /* Ignore filesystem cleanup errors for already-removed files. */ }
+  }
+}
+
+export async function deleteQuiz(req, res, next) {
+  try {
+    const code = String(req.params.code ?? '').toUpperCase();
+    const quiz = await Quiz.findOne({ code });
+    if (!quiz) return res.json({ ok: true, deleted: false });
+    if (req.get('x-host-token') !== quiz.hostToken) return res.status(401).json({ error: 'Host authorization required.' });
+    const { deleted, unreferencedUploads } = Quiz.deleteByCode(code);
+    cleanupUploadedImages(unreferencedUploads);
+    return res.json({ ok: true, deleted });
+  } catch (error) { next(error); }
 }
 
 export async function createQuiz(req, res, next) {

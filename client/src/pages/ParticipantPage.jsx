@@ -46,9 +46,19 @@ export default function ParticipantPage({ code: initialCode }) {
     const onResult = (result) => { setAnswerResult(result); setAnswerIndex(result.choiceIndex); setQuestionPhase('leaderboard'); };
     const onReceived = () => setAnswerIndex((current) => current === null ? -1 : current);
     const onFinished = ({ quiz: state, results: scores }) => { setQuiz(state); setResults(scores); setPhase('finished'); setQuestionPhase('finished'); };
-    socket.on('connect', reconnect); socket.on('quiz:state', onState); socket.on('quiz:timer', onTimer); socket.on('quiz:stats', onStats); socket.on('quiz:closed', onClosed); socket.on('quiz:scores', onScores); socket.on('answer:result', onResult); socket.on('answer:received', onReceived); socket.on('quiz:finished', onFinished);
+    const onDeleted = ({ message } = {}) => {
+      localStorage.removeItem(participantStorageKey(code));
+      setPhase((current) => {
+        if (current === 'finished') return current;
+        setError(message || 'The host closed this quiz. All session data has been erased.');
+        setParticipant(null);
+        setQuiz(null);
+        return 'welcome';
+      });
+    };
+    socket.on('connect', reconnect); socket.on('quiz:state', onState); socket.on('quiz:timer', onTimer); socket.on('quiz:stats', onStats); socket.on('quiz:closed', onClosed); socket.on('quiz:scores', onScores); socket.on('answer:result', onResult); socket.on('answer:received', onReceived); socket.on('quiz:finished', onFinished); socket.on('quiz:deleted', onDeleted);
     socket.connect(); if (socket.connected) reconnect();
-    return () => { socket.off('connect', reconnect); socket.off('quiz:state', onState); socket.off('quiz:timer', onTimer); socket.off('quiz:stats', onStats); socket.off('quiz:closed', onClosed); socket.off('quiz:scores', onScores); socket.off('answer:result', onResult); socket.off('answer:received', onReceived); socket.off('quiz:finished', onFinished); socket.disconnect(); };
+    return () => { socket.off('connect', reconnect); socket.off('quiz:state', onState); socket.off('quiz:timer', onTimer); socket.off('quiz:stats', onStats); socket.off('quiz:closed', onClosed); socket.off('quiz:scores', onScores); socket.off('answer:result', onResult); socket.off('answer:received', onReceived); socket.off('quiz:finished', onFinished); socket.off('quiz:deleted', onDeleted); socket.disconnect(); };
   }, [participant?.token, quiz?.code]);
 
   const currentQuestion = quiz?.question;

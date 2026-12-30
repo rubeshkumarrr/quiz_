@@ -28,3 +28,4 @@
 .participant-question-image{margin:16px auto 0;max-width:560px}
 .participant-question-image img{max-height:280px}
 .spin{animation:spin .9s linear infinite}
+.sidebar-logout{background:none;border:0;cursor:pointer}

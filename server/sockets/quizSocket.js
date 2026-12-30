@@ -1,9 +1,11 @@
 import { nanoid } from 'nanoid';
 import Quiz from '../models/Quiz.js';
-import { hostView, publicView, resultView } from '../controllers/quizController.js';
+import { cleanupUploadedImages, hostView, publicView, resultView } from '../controllers/quizController.js';
 
 const timers = new Map();
+const hostDisconnectTimers = new Map();
 const closingQuestions = new Set();
+const HOST_DISCONNECT_GRACE_MS = 30_000;
 const room = (code) => `quiz:${code}`;
 const hostRoom = (code) => `host:${code}`;
 const safeAck = (ack, data) => { if (typeof ack === 'function') ack(data); };
@@ -13,7 +15,8 @@ export function registerQuizSockets(io) {
     socket.on('host:subscribe', async ({ code, token } = {}, ack) => {
       try {
         const quiz = await Quiz.findOne({ code: String(code ?? '').toUpperCase() });
-        if (!quiz || quiz.hostToken !== token) return safeAck(ack, { error: 'Host link is invalid.' });
+        if (!quiz || quiz.hostToken !== token) return safeAck(ack, { error: 'Host link is invalid or this quiz has been closed.' });
+        clearHostDisconnectTimer(quiz.code);
         socket.data.role = 'host'; socket.data.code = quiz.code;
         socket.join(room(quiz.code)); socket.join(hostRoom(quiz.code));
         safeAck(ack, { ok: true, quiz: hostView(quiz) });
@@ -68,6 +71,7 @@ export function registerQuizSockets(io) {
       if (nextIndex >= quiz.questions.length) {
         quiz.status = 'finished'; quiz.endsAt = null; await quiz.save(); clearTimer(quiz.code);
         emitFinished(io, quiz);
+        eraseQuizData(io, quiz.code, { notifyParticipants: false });
       } else await openQuestion(io, quiz, nextIndex);
       safeAck(ack, { ok: true });
     });
@@ -91,7 +95,16 @@ export function registerQuizSockets(io) {
       const quiz = await hostQuiz(socket, ack); if (!quiz) return;
       if (quiz.currentQuestionIndex >= 0 && !quiz.questionClosed) await closeQuestion(io, quiz);
       quiz.status = 'finished'; quiz.endsAt = null; await quiz.save(); clearTimer(quiz.code);
-      emitFinished(io, quiz); safeAck(ack, { ok: true });
+      emitFinished(io, quiz);
+      eraseQuizData(io, quiz.code, { notifyParticipants: false });
+      safeAck(ack, { ok: true, erased: true });
+    });
+
+    socket.on('host:close', async (ack) => {
+      if (socket.data.role !== 'host' || !socket.data.code) return safeAck(ack, { ok: true, erased: false });
+      const code = socket.data.code;
+      eraseQuizData(io, code, { notifyParticipants: true });
+      safeAck(ack, { ok: true, erased: true });
     });
 
     socket.on('participant:answer', async ({ choiceIndex } = {}, ack) => {
@@ -124,7 +137,12 @@ export function registerQuizSockets(io) {
     });
 
     socket.on('disconnect', async () => {
-      const { code, participantId } = socket.data;
+      const { role, code, participantId } = socket.data;
+      if (role === 'host' && code) {
+        const anotherHostConnected = [...io.sockets.sockets.values()].some((activeSocket) => activeSocket.data.role === 'host' && activeSocket.data.code === code);
+        if (!anotherHostConnected) scheduleHostCleanup(io, code);
+        return;
+      }
       if (!code || !participantId) return;
       try {
         const quiz = await Quiz.findOne({ code });
@@ -206,3 +224,30 @@ function emitFinished(io, quiz) {
   io.to(hostRoom(quiz.code)).emit('quiz:host-finished', { quiz: hostView(quiz), results });
 }
 function clearTimer(code) { if (timers.has(code)) clearInterval(timers.get(code)); timers.delete(code); }
+function clearHostDisconnectTimer(code) {
+  if (hostDisconnectTimers.has(code)) clearTimeout(hostDisconnectTimers.get(code));
+  hostDisconnectTimers.delete(code);
+}
+function scheduleHostCleanup(io, code) {
+  clearHostDisconnectTimer(code);
+  const timeout = setTimeout(() => {
+    hostDisconnectTimers.delete(code);
+    const hostBack = [...io.sockets.sockets.values()].some((activeSocket) => activeSocket.data.role === 'host' && activeSocket.data.code === code);
+    if (!hostBack) eraseQuizData(io, code, { notifyParticipants: true });
+  }, HOST_DISCONNECT_GRACE_MS);
+  hostDisconnectTimers.set(code, timeout);
+}
+function eraseQuizData(io, code, { notifyParticipants = false } = {}) {
+  clearTimer(code);
+  clearHostDisconnectTimer(code);
+  try {
+    const { deleted, unreferencedUploads } = Quiz.deleteByCode(code);
+    cleanupUploadedImages(unreferencedUploads);
+    if (deleted && notifyParticipants) {
+      io.to(room(code)).emit('quiz:deleted', {
+        code,
+        message: 'The host closed this quiz. All session data has been erased.',
+      });
+    }
+  } catch { /* Quiz may already be deleted. */ }
+}

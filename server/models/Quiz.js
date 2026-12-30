@@ -168,4 +168,20 @@ export default class Quiz {
     });
     return submit();
   }
+
+  static deleteByCode(code) {
+    const normalized = String(code ?? '').toUpperCase();
+    const remove = db.transaction(() => {
+      const imageRows = db.prepare('SELECT DISTINCT image_url AS imageUrl FROM questions WHERE quiz_code = ? AND image_url IS NOT NULL').all(normalized);
+      const result = db.prepare('DELETE FROM quizzes WHERE code = ?').run(normalized);
+      const unreferencedUploads = [];
+      for (const row of imageRows) {
+        if (!row.imageUrl?.startsWith('/api/uploads/')) continue;
+        const stillUsed = db.prepare('SELECT 1 FROM questions WHERE image_url = ? LIMIT 1').get(row.imageUrl);
+        if (!stillUsed) unreferencedUploads.push(row.imageUrl.slice('/api/uploads/'.length));
+      }
+      return { deleted: result.changes > 0, unreferencedUploads };
+    });
+    return remove();
+  }
 }
