@@ -22,7 +22,11 @@ export async function request(path, options = {}) {
 
 export function emitAck(event, payload = {}) {
   return new Promise((resolve) => {
-    socket.emit(event, payload, (result) => resolve(result || { error: 'No response from server.' }));
+    const timer = setTimeout(() => resolve({ error: 'Server response timed out.' }), 10000);
+    socket.emit(event, payload, (result) => {
+      clearTimeout(timer);
+      resolve(result || { error: 'No response from server.' });
+    });
   });
 }
 

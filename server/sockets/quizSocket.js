@@ -9,6 +9,7 @@ const HOST_DISCONNECT_GRACE_MS = 30_000;
 const room = (code) => `quiz:${code}`;
 const hostRoom = (code) => `host:${code}`;
 const safeAck = (ack, data) => { if (typeof ack === 'function') ack(data); };
+const resolveAck = (first, second) => (typeof first === 'function' ? first : second);
 
 export function registerQuizSockets(io) {
   io.on('connection', (socket) => {
@@ -55,7 +56,8 @@ export function registerQuizSockets(io) {
       }
     });
 
-    socket.on('host:start', async (ack) => {
+    socket.on('host:start', async (payload, maybeAck) => {
+      const ack = resolveAck(payload, maybeAck);
       const quiz = await hostQuiz(socket, ack);
       if (!quiz) return;
       if (quiz.status !== 'lobby' || !quiz.questions.length) return safeAck(ack, { error: 'Quiz cannot be started right now.' });
@@ -63,7 +65,8 @@ export function registerQuizSockets(io) {
       safeAck(ack, { ok: true });
     });
 
-    socket.on('host:next', async (ack) => {
+    socket.on('host:next', async (payload, maybeAck) => {
+      const ack = resolveAck(payload, maybeAck);
       const quiz = await hostQuiz(socket, ack);
       if (!quiz) return;
       if (quiz.status !== 'active' || !quiz.questionClosed) return safeAck(ack, { error: 'Close the current question before continuing.' });
@@ -76,13 +79,15 @@ export function registerQuizSockets(io) {
       safeAck(ack, { ok: true });
     });
 
-    socket.on('host:pause', async (ack) => {
+    socket.on('host:pause', async (payload, maybeAck) => {
+      const ack = resolveAck(payload, maybeAck);
       const quiz = await hostQuiz(socket, ack); if (!quiz) return;
       if (quiz.status !== 'active' || quiz.questionClosed) return safeAck(ack, { error: 'Quiz is not running.' });
       quiz.status = 'paused'; quiz.pausedAt = new Date(); await quiz.save(); clearTimer(quiz.code); emitState(io, quiz); safeAck(ack, { ok: true });
     });
 
-    socket.on('host:resume', async (ack) => {
+    socket.on('host:resume', async (payload, maybeAck) => {
+      const ack = resolveAck(payload, maybeAck);
       const quiz = await hostQuiz(socket, ack); if (!quiz) return;
       if (quiz.status !== 'paused') return safeAck(ack, { error: 'Quiz is not paused.' });
       const pausedFor = Date.now() - new Date(quiz.pausedAt).getTime();
@@ -91,7 +96,8 @@ export function registerQuizSockets(io) {
       quiz.pausedAt = null; quiz.status = 'active'; await quiz.save(); scheduleTimer(io, quiz); emitState(io, quiz); safeAck(ack, { ok: true });
     });
 
-    socket.on('host:end', async (ack) => {
+    socket.on('host:end', async (payload, maybeAck) => {
+      const ack = resolveAck(payload, maybeAck);
       const quiz = await hostQuiz(socket, ack); if (!quiz) return;
       if (quiz.currentQuestionIndex >= 0 && !quiz.questionClosed) await closeQuestion(io, quiz);
       quiz.status = 'finished'; quiz.endsAt = null; await quiz.save(); clearTimer(quiz.code);
@@ -100,7 +106,8 @@ export function registerQuizSockets(io) {
       safeAck(ack, { ok: true, erased: true });
     });
 
-    socket.on('host:close', async (ack) => {
+    socket.on('host:close', async (payload, maybeAck) => {
+      const ack = resolveAck(payload, maybeAck);
       if (socket.data.role !== 'host' || !socket.data.code) return safeAck(ack, { ok: true, erased: false });
       const code = socket.data.code;
       eraseQuizData(io, code, { notifyParticipants: true });
